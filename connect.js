@@ -1,7 +1,7 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.2.0
+// @version 0.2.1
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
@@ -154,7 +154,7 @@ async function updateProvider(d, snapshot) {
   const connected = !!d.online && !!d.control && (isOwner || !session || !session.owner || session.owner === identity().id || !!(owner && owner.online));
   const cast = isOwner && nk.host.has('player.remote@3');
   if (providers.has(key) && castProviders.has(key) !== cast) {
-    await nk.player.session.unregister(providers.get(key));
+    await nk.player.session.unregister(providers.get(key), { message: '播放设备已切换' });
     providers.delete(key);
     castProviders.delete(key);
   }
@@ -238,13 +238,15 @@ async function reconcileSession(force) {
   if (ownerChanged || force) {
     const target = await nk.player.session.target();
     const selected = [...providers].find(([, sid]) => target.kind === 'remote' && sid === target.session);
-    if (selected && (selected[0] !== session.owner || force)) {
-      await nk.player.session.unregister(selected[1]);
+    // Registering a cast provider selects it automatically. Keep the selected
+    // owner intact after a successful handoff: unregistering emits "投放已结束".
+    if (selected && session.owner === self) {
+      await nk.player.session.unregister(selected[1], { message: '播放设备已切换到本机' });
       providers.delete(selected[0]);
       castProviders.delete(selected[0]);
     }
-    if (owner && providers.has(owner.id)) {
-      await nk.player.session.unregister(providers.get(owner.id));
+    if (owner && castProviders.has(owner.id) && (!selected || selected[0] !== owner.id)) {
+      await nk.player.session.unregister(providers.get(owner.id), { message: '已恢复当前播放设备' });
       providers.delete(owner.id);
       castProviders.delete(owner.id);
     }
