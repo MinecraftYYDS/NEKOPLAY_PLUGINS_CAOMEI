@@ -1,7 +1,7 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.2.2
+// @version 0.2.3
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
@@ -54,6 +54,14 @@ function save() { nk.store.set('connect', config); }
 function refresh() { nk.ui.refresh(); }
 function errorText(e) { return e && e.message || String(e); }
 function failure(message) { return { ok: false, message }; }
+
+function playbackOwnerMessage() {
+  if (!session || !session.owner) return '尚未选择播放设备';
+  if (session.transfer) return '正在切换播放设备';
+  if (session.owner === identity().id) return '当前播放设备：本机（' + identity().name + '）';
+  const owner = devices.find(d => d.id === session.owner);
+  return owner ? '当前播放设备：' + owner.name : '当前播放设备已更新';
+}
 
 function serverUrl(value) {
   const url = String(value || '').trim().replace(/\/+$/, '');
@@ -155,7 +163,11 @@ async function updateProvider(d, snapshot) {
   const connected = !!d.online && !!d.control && (isOwner || !session || !session.owner || session.owner === identity().id || !!(owner && owner.online));
   const cast = isOwner && nk.host.has('player.remote@3');
   if (providers.has(key) && castProviders.has(key) !== cast) {
-    await nk.player.session.unregister(providers.get(key), { message: '播放设备已切换' });
+    // The host appends the name of the provider being removed, not the
+    // destination device. Only describe the view that is being closed here.
+    await nk.player.session.unregister(providers.get(key), {
+      message: castProviders.has(key) ? '已关闭旧设备视图' : '正在更新设备视图'
+    });
     providers.delete(key);
     castProviders.delete(key);
   }
@@ -184,7 +196,7 @@ async function updateDevices(list) {
   devices = list.filter(d => d.id !== self);
   for (const [id, sid] of providers) {
     if (!devices.some(d => d.id === id)) {
-      await nk.player.session.unregister(sid);
+      await nk.player.session.unregister(sid, { message: '已移除设备视图' });
       providers.delete(id);
       castProviders.delete(id);
       snapshots.delete(id);
@@ -242,12 +254,12 @@ async function reconcileSession(force) {
     // Registering a cast provider selects it automatically. Keep the selected
     // owner intact after a successful handoff: unregistering emits "投放已结束".
     if (selected && session.owner === self) {
-      await nk.player.session.unregister(selected[1], { message: '播放设备已切换到本机' });
+      await nk.player.session.unregister(selected[1], { message: '已关闭旧设备视图' });
       providers.delete(selected[0]);
       castProviders.delete(selected[0]);
     }
     if (owner && castProviders.has(owner.id) && (!selected || selected[0] !== owner.id)) {
-      await nk.player.session.unregister(providers.get(owner.id), { message: '已恢复当前播放设备' });
+      await nk.player.session.unregister(providers.get(owner.id), { message: '正在刷新设备视图' });
       providers.delete(owner.id);
       castProviders.delete(owner.id);
     }
@@ -264,7 +276,8 @@ async function applySession(value) {
     try { value = await api('session', 'POST', { op: 'claim' }); }
     catch (_) { value = await api('session'); }
   }
-  const changed = !session || value.owner !== session.owner;
+  const previous = session;
+  const changed = !previous || value.owner !== previous.owner;
   session = value;
   sessionReady = true;
   if ((changed || !value.transfer) && value.owner === identity().id) {
@@ -272,6 +285,11 @@ async function applySession(value) {
     publish();
   }
   await reconcileSession();
+  const finished = previous && previous.transfer && previous.phase === 'committing' && !value.transfer && previous.owner === value.owner;
+  const recovered = previous && previous.owner && changed && !previous.transfer && !value.transfer;
+  // The initiating device reports its own result after the handoff returns.
+  // Other devices report the confirmed owner only after the transaction ends.
+  if (!transferring && !recovering && (finished || recovered)) nk.ui.toast(playbackOwnerMessage());
 }
 
 async function syncOp(op, data) {
@@ -540,7 +558,7 @@ async function disconnect() {
   session = null;
   sessionReady = false;
   lastSelectedOwner = '';
-  for (const sid of providers.values()) await nk.player.session.unregister(sid);
+  for (const sid of providers.values()) await nk.player.session.unregister(sid, { message: '已关闭同步设备视图' });
   providers.clear();
   castProviders.clear();
   snapshots.clear();
@@ -632,7 +650,7 @@ async function localPlayback() {
   preparations.clear();
   lastError = '';
   refresh();
-  return { ok: true, message: '已切回本机独立播放' };
+  return { ok: true, message: '当前播放设备：本机（独立播放）' };
 }
 
 async function handoff(target) {
@@ -648,7 +666,7 @@ async function handoff(target) {
     // Online/offline notifications can arrive just after the user's selection.
     // Get authoritative state before deciding between normal and offline handoff.
     await refreshSessionState();
-    if (target === session.owner) return { ok: true };
+    if (target === session.owner) return { ok: true, message: playbackOwnerMessage() };
     if (target === self && ownerOffline()) return await recoverSession();
     if (session.transfer) return failure('已有播放接力正在进行');
     const source = session.owner;
@@ -675,7 +693,7 @@ async function handoff(target) {
     }
     await callDevice(source, { kind: 'complete', txId, transfer: transfer.transfer });
     await syncOp('finish', { transfer: transfer.transfer });
-    return { ok: true };
+    return { ok: true, message: playbackOwnerMessage() };
   } catch (e) {
     if (transfer && !activated) {
       try {
@@ -691,7 +709,7 @@ async function handoff(target) {
       // Retry only the offline recovery path, never replay a normal transfer.
       try {
         await refreshSessionState();
-        if (session.owner === self) return { ok: true };
+        if (session.owner === self) return { ok: true, message: playbackOwnerMessage() };
         if (ownerOffline()) return await recoverSession();
         if (session.transfer) return failure('已有播放接力正在进行');
       } catch (_) {}
@@ -754,15 +772,15 @@ async function recoverSession() {
       const result = await nk.player.handoff.commit({ txId: prepared.txId, snapshot: {
         wasPlaying: !!(snapshot.playing || snapshot.loading && snapshot.want), position: snapshot.position, index: snapshot.index, mode: snapshot.mode
       } });
-      if (result.ok) return { ok: true, message: '已切回本机并恢复播放进度' };
-      return { ok: true, message: '已切回本机，但暂时无法恢复原设备的歌曲' };
+      if (result.ok) return { ok: true, message: playbackOwnerMessage() + '，已恢复播放进度' };
+      return { ok: true, message: playbackOwnerMessage() + '，暂时无法恢复原歌曲' };
     }
-    return { ok: true, message: snapshot && snapshot.track ? '已切回本机，但原歌曲无法播放，请在本机选择歌曲' : '已切回本机播放' };
+    return { ok: true, message: playbackOwnerMessage() + (snapshot && snapshot.track ? '，原歌曲无法播放，请重新选择歌曲' : '') };
   } catch (e) {
     if (!claimed && prepared && prepared.ok) {
       try { await nk.player.handoff.abort({ txId: prepared.txId, role: 'target' }); } catch (_) {}
     }
-    if (claimed) return { ok: true, message: '已切回本机，但原播放进度恢复失败' };
+    if (claimed) return { ok: true, message: playbackOwnerMessage() + '，原播放进度恢复失败' };
     throw e;
   } finally {
     recovering = false;
