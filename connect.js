@@ -1,7 +1,7 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.2.4
+// @version 0.2.5
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
@@ -11,12 +11,16 @@
 // @details 在多端互联页面配对服务器，然后在原生播放设备面板切换声音输出设备。
 // @details 支持手动配置快照与加密账号迁移；账号迁移需要 HTTPS 服务器。
 // @details 支持服务器时钟校准，补偿控制端歌词和进度显示的网络延迟。
+// @details Android 支持通过宿主后台同步服务保持连接；不播放音频时受宿主 30 分钟限制。
 
 const required = ['net.pair', 'net.session', 'device.identity', 'storage.secure', 'player.snapshot',
   'player.items', 'player.execute', 'player.resolveTrack', 'player.remote@3', 'player.handoffTx', 'ui.prompt', 'ui.confirm', 'ui.choose'];
 const supported = required.every(x => nk.host.has(x));
 const protocol = 'nk-connect.v1';
-let config = Object.assign({ url: '', name: '', control: true, localOnly: false }, nk.store.get('connect') || {});
+const android = nk.host.platform === 'android';
+const backgroundSupported = android && nk.host.has('player.queues@2');
+const backgroundSlot = 'connect_background';
+let config = Object.assign({ url: '', name: '', control: true, localOnly: false, keepBackground: true }, nk.store.get('connect') || {});
 let token = '';
 let ws = null;
 let state = 'closed';
@@ -45,6 +49,11 @@ let clockSupported = null;
 let clockTask = null;
 let clockCycle = 0;
 let clockAttempt = null;
+let backgroundWork = Promise.resolve();
+let backgroundHolding = false;
+let backgroundError = '';
+let returningFromBackgroundSlot = null;
+let lastLocalPlaying = false;
 const providers = new Map();
 const castProviders = new Set();
 const snapshots = new Map();
@@ -62,6 +71,64 @@ function save() { nk.store.set('connect', config); }
 function refresh() { nk.ui.refresh(); }
 function errorText(e) { return e && e.message || String(e); }
 function failure(message) { return { ok: false, message }; }
+
+function backgroundQueueActive() {
+  return backgroundSupported && backgroundHolding && nk.player.snapshot({ slot: backgroundSlot, queue: false }).active;
+}
+
+async function returnFromBackgroundQueue() {
+  if (returningFromBackgroundSlot) return returningFromBackgroundSlot;
+  if (!backgroundQueueActive()) return;
+  // This is a parked status slot for the host's SyncHold service, never a
+  // music queue. If opened in the UI, immediately return to the user's queue.
+  const play = !!session && session.owner === identity().id && lastLocalPlaying;
+  const work = (async () => {
+    const result = await nk.player.execute({ slot: backgroundSlot, op: 'leaveQueue', play });
+    if (!result.ok) throw new Error(result.message || '无法返回原播放队列');
+  })();
+  returningFromBackgroundSlot = work;
+  try {
+    await work;
+  } finally { returningFromBackgroundSlot = null; }
+}
+
+function setBackgroundHold(keep) {
+  if (!backgroundSupported) return Promise.resolve();
+  const current = generation;
+  const work = backgroundWork.catch(() => {}).then(async () => {
+    if (current !== generation) return;
+    const enabled = keep && config.keepBackground && !config.localOnly && !!token && !!config.url;
+    const snapshot = nk.player.snapshot({ slot: backgroundSlot, queue: false });
+    if (!enabled) {
+      if (snapshot.open) {
+        const result = await nk.player.execute({ slot: backgroundSlot, op: 'closeQueue' });
+        if (!result.ok) throw new Error(result.message || '关闭后台同步失败');
+      }
+      backgroundHolding = false;
+      backgroundError = '';
+      refresh();
+      return;
+    }
+    if (!snapshot.open) {
+      const opened = await nk.player.execute({ slot: backgroundSlot, op: 'openQueue', use: false, locked: true });
+      if (!opened.ok) throw new Error(opened.message || '无法打开后台同步状态');
+    }
+    const text = state === 'open' ? '在线' : state === 'suspended' ? '等待前台' : '连接中';
+    const result = await nk.player.execute({
+      slot: backgroundSlot, op: 'queueStatus', tone: state === 'open' ? 'ok' : 'busy', text, live: true
+    });
+    if (!result.ok) throw new Error(result.message || '宿主未接受后台同步请求');
+    backgroundHolding = true;
+    backgroundError = '';
+    refresh();
+  }).catch(e => {
+    backgroundHolding = false;
+    backgroundError = errorText(e);
+    refresh();
+  });
+  backgroundWork = work;
+  return work;
+}
 
 function playbackOwnerMessage() {
   if (!session || !session.owner) return '尚未选择播放设备';
@@ -238,6 +305,10 @@ function newerSnapshot(previous, next) {
 
 async function publish() {
   if (recovering || state !== 'open' || !sessionReady || !session || session.transfer || session.owner !== identity().id) return;
+  if (backgroundQueueActive()) {
+    returnFromBackgroundQueue().catch(() => {});
+    return;
+  }
   dirty = true;
   if (publishing) return;
   publishing = true;
@@ -443,6 +514,7 @@ function queueSession(value) {
 }
 
 async function executeCommand(cmd, from) {
+  await returnFromBackgroundQueue();
   if (cmd.op === 'replacePage') {
     const now = Date.now();
     let transfer = queueTransfers.get(from);
@@ -478,6 +550,7 @@ async function handleRequest(data, from) {
     return { ok: true, recipient: await nk.accounts.recipient() };
   }
   if (!config.control) return failure('本机已禁止远程控制');
+  await returnFromBackgroundQueue();
   if (data.kind === 'command') {
     if (!sessionReady || !session || session.owner !== identity().id || session.transfer || transactions.size) return failure('本机不是当前播放设备或正在接力');
     return executeCommand(data.command, from);
@@ -629,11 +702,17 @@ async function connect() {
     protocols: [protocol], headers: { Authorization: 'Bearer ' + token }
   });
   ws = socket;
+  if (backgroundSupported) {
+    const initial = nk.player.snapshot({ queue: false });
+    lastLocalPlaying = initial.playing || initial.loading && initial.want;
+    setBackgroundHold(true);
+  }
   socket.onOpen = () => {
     if (current !== generation) return;
     state = 'open';
     publishedQueue = '';
     lastError = '';
+    setBackgroundHold(true);
     resetClock();
     syncClock(true).catch(() => {});
     (async () => {
@@ -660,6 +739,10 @@ async function connect() {
   socket.onState = value => {
     if (current !== generation) return;
     state = value;
+    if (value === 'closed') {
+      ws = null;
+      setBackgroundHold(false);
+    } else setBackgroundHold(true);
     if (value !== 'open') {
       resetClock();
       settlePending('连接中断，执行结果未知');
@@ -674,6 +757,7 @@ async function connect() {
       lastError = e.reason || '连接已关闭';
       ws = null;
       resetClock();
+      setBackgroundHold(false);
     }
     refresh();
   };
@@ -693,6 +777,7 @@ async function disconnect() {
   lastSelectedOwner = '';
   state = 'closed';
   resetClock();
+  await setBackgroundHold(false);
   settlePending('连接已关闭');
   queueTransfers.clear();
   if (timer !== null) clearInterval(timer);
@@ -1000,8 +1085,15 @@ async function receiveFile() {
 
 nk.registerFeature({
   entries: [{ id: 'connect', title: '多端互联', icon: 'cloud', where: ['nav'] }],
-  render() {
+  queues: backgroundSupported ? [{
+    id: backgroundSlot, title: '互联状态', route: backgroundSlot, visibleWhen: '$store.connectHoldVisible'
+  }] : [],
+  render(ctx) {
     if (!supported) return { type: 'text', text: '需要更新 NEKOPLAY：当前版本缺少多设备互联接口。' };
+    if (ctx && ctx.route === backgroundSlot) return { type: 'column', gap: 8, children: [
+      { type: 'text', text: '此状态页用于 Android 后台同步，不用于播放音乐。', tone: 'sub' },
+      { type: 'button', text: '返回原播放队列', action: 'leaveBackground' }
+    ] };
     const children = [
       { type: 'text', text: 'NEKOPLAY Connect', size: 26, weight: 800 },
       { type: 'text', text: config.localOnly ? '本机独立播放 · 多端同步已暂停' : state === 'open' ? '已连接 · ' + config.url : '未连接 · ' + (config.url || '请先配对服务器'), tone: 'sub' },
@@ -1018,6 +1110,11 @@ nk.registerFeature({
     ];
     if (lastError) children.push({ type: 'text', text: lastError, tone: 'sub' });
     if (state === 'open') children.push({ type: 'text', text: clockStatus(), tone: 'sub' });
+    if (backgroundSupported) {
+      children.push({ type: 'switch', label: 'Android 后台保持同步', sub: '使用宿主前台服务和常驻通知；不播放音频时最多保持 30 分钟', value: config.keepBackground, action: 'background' });
+      if (backgroundError) children.push({ type: 'text', text: '后台同步：' + backgroundError, tone: 'sub' });
+      else if (backgroundHolding) children.push({ type: 'text', text: '已请求宿主保持后台同步', tone: 'sub' });
+    } else if (android) children.push({ type: 'text', text: '后台同步需要支持 player.queues@2 的 NEKOPLAY 版本', tone: 'sub' });
     if (config.url && state !== 'open' && !config.localOnly) children.push({ type: 'button', text: '切回本机独立播放', action: 'local' });
     if (nk.host.has('ui.qr')) children.push({ type: 'button', text: '读取配对二维码', action: 'scan' });
     if (state === 'open') {
@@ -1080,6 +1177,12 @@ nk.registerFeature({
         }
         save();
         if (token) await api('devices/' + identity().id, 'PATCH', identity());
+      } else if (action === 'background') {
+        config.keepBackground = !!payload.value;
+        save();
+        await setBackgroundHold(!!ws);
+      } else if (action === 'leaveBackground') {
+        await returnFromBackgroundQueue();
       } else if (action === 'unlock') {
         if (await nk.ui.confirm('解除接力锁定？', '请先确认另一台设备的播放状态。解除后不会自动恢复本机播放。')) transactions.clear();
       } else if (action === 'resolve') {
@@ -1109,6 +1212,14 @@ nk.registerFeature({
   },
   onPlayerChange() {
     if (!supported) return;
+    if (backgroundQueueActive()) {
+      returnFromBackgroundQueue().catch(() => {});
+      return;
+    }
+    if (backgroundSupported) {
+      const local = nk.player.snapshot({ queue: false });
+      lastLocalPlaying = local.playing || local.loading && local.want;
+    }
     enforceSilence().catch(e => { lastError = errorText(e); refresh(); });
     publish();
   },
@@ -1139,6 +1250,7 @@ nk.registerFeature({
     if (e.type === 'foreground' || (e.type === 'network' && e.online)) {
       if (config.localOnly) return;
       if (!ws) return connect();
+      if (e.type === 'foreground') setBackgroundHold(true);
       syncClock(true).catch(() => {});
       publish();
     }
