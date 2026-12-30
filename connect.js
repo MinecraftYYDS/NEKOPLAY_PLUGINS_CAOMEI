@@ -1,7 +1,7 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.2.3
+// @version 0.2.4
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
@@ -10,6 +10,7 @@
 // @desc 多设备共享同一播放会话，切换播放设备时无缝接力
 // @details 在多端互联页面配对服务器，然后在原生播放设备面板切换声音输出设备。
 // @details 支持手动配置快照与加密账号迁移；账号迁移需要 HTTPS 服务器。
+// @details 支持服务器时钟校准，补偿控制端歌词和进度显示的网络延迟。
 
 const required = ['net.pair', 'net.session', 'device.identity', 'storage.secure', 'player.snapshot',
   'player.items', 'player.execute', 'player.resolveTrack', 'player.remote@3', 'player.handoffTx', 'ui.prompt', 'ui.confirm', 'ui.choose'];
@@ -37,6 +38,13 @@ let selectionTimer = null;
 let lastSelectedOwner = '';
 let leaving = false;
 let recovering = false;
+const clockInterval = 30000;
+const clockMaxAge = 120000;
+let clock = null;
+let clockSupported = null;
+let clockTask = null;
+let clockCycle = 0;
+let clockAttempt = null;
 const providers = new Map();
 const castProviders = new Set();
 const snapshots = new Map();
@@ -69,9 +77,9 @@ function serverUrl(value) {
   return url;
 }
 
-async function api(path, method, body, unauthenticated) {
+async function api(path, method, body, unauthenticated, timeoutMs) {
   const headers = unauthenticated ? {} : { Authorization: 'Bearer ' + token };
-  const r = await nk.http({ url: config.url + '/api/v1/' + path, method: method || 'GET', headers, json: body, timeoutMs: 20000, redirect: false });
+  const r = await nk.http({ url: config.url + '/api/v1/' + path, method: method || 'GET', headers, json: body, timeoutMs: timeoutMs || 20000, redirect: false });
   if (r.status < 200 || r.status >= 300) {
     let message = '服务器请求失败 (' + r.status + ')';
     try { message = r.json().message || message; } catch (_) {}
@@ -80,6 +88,108 @@ async function api(path, method, body, unauthenticated) {
     throw error;
   }
   return r.json();
+}
+
+function monotonicNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+}
+
+function serverNow() {
+  if (!clock) return null;
+  const elapsed = monotonicNow() - clock.monoAt;
+  if (elapsed < 0 || elapsed > clockMaxAge) return null;
+  return clock.serverAt + elapsed;
+}
+
+function resetClock() {
+  ++clockCycle;
+  clock = null;
+  clockSupported = null;
+  clockTask = null;
+  clockAttempt = null;
+}
+
+async function clockProbe() {
+  const sent = monotonicNow();
+  const wallSent = Date.now();
+  const reply = await api('time', 'GET', undefined, true, 3000);
+  const received = monotonicNow();
+  const wallReceived = Date.now();
+  const elapsed = received - sent;
+  const processing = reply.sentAt - reply.receivedAt;
+  if (!Number.isFinite(reply.receivedAt) || !Number.isFinite(reply.sentAt) ||
+      elapsed < 0 || elapsed > 3000 || processing < 0 || processing > elapsed + 2 ||
+      Math.abs(wallReceived - wallSent - elapsed) > 100) return null;
+  const rtt = Math.max(0, elapsed - processing);
+  // NTP-style midpoint estimate at the instant the reply reaches this device.
+  return { rtt, serverAt: reply.sentAt + rtt / 2, monoAt: received };
+}
+
+async function syncClock(force) {
+  if (state !== 'open' || clockSupported === false) return;
+  if (clockTask) return clockTask;
+  const now = monotonicNow();
+  const age = clockAttempt === null ? Infinity : now - clockAttempt;
+  if (!force && age >= 0 && age < clockInterval) return;
+  clockAttempt = now;
+  const cycle = clockCycle;
+  const current = generation;
+  const task = (async () => {
+    const valid = [];
+    const count = clock ? 3 : 5;
+    for (let i = 0; i < count; i++) {
+      if (cycle !== clockCycle || current !== generation || state !== 'open') return;
+      try {
+        const sample = await clockProbe();
+        if (sample) valid.push(sample);
+      } catch (e) {
+        if (cycle !== clockCycle || current !== generation) return;
+        if (e.status === 404 || e.status === 405) {
+          clockSupported = false;
+          clock = null;
+          break;
+        }
+        // A disconnected network should not hold up the playback session.
+        if (!valid.length && i >= 1) break;
+      }
+    }
+    if (cycle !== clockCycle || current !== generation || state !== 'open') return;
+    if (valid.length) {
+      valid.sort((a, b) => a.rtt - b.rtt);
+      clock = valid[0];
+      clockSupported = true;
+      // Restamp the owner's snapshot and recalibrate any displayed remote view
+      // without changing its underlying cached position or queue.
+      publish();
+      const work = updates.catch(() => {}).then(async () => {
+        if (cycle !== clockCycle || current !== generation || !session || session.transfer || session.owner === identity().id) return;
+        const snapshot = snapshots.get(session.owner);
+        if (!snapshot) return;
+        for (const d of devices) {
+          const view = Object.assign({}, snapshot);
+          if (providers.has(d.id)) {
+            delete view.queue;
+            delete view.items;
+          }
+          await updateProvider(d, view);
+        }
+      });
+      updates = work;
+      await work.catch(() => {});
+    }
+    refresh();
+  })();
+  clockTask = task;
+  try { await task; }
+  finally { if (clockTask === task) clockTask = null; }
+}
+
+function clockStatus() {
+  if (clockSupported === false) return '时钟同步：请升级服务端';
+  const now = serverNow();
+  if (now === null) return '时钟同步：' + (clockTask ? '正在校准' : '等待校准');
+  const offset = Math.round(now - Date.now());
+  return '时钟已校准 · RTT ' + Math.round(clock.rtt) + ' ms · 校正量 ' + (offset >= 0 ? '+' : '') + offset + ' ms';
 }
 
 function trackRef(track) {
@@ -97,7 +207,33 @@ function wireSnapshot(s) {
   }
   safe.track = trackRef(s.track);
   if (s.queue) safe.queue = s.queue.map(trackRef);
+  const now = serverNow();
+  const sampleAge = Date.now() - s.at;
+  if (now !== null && Number.isFinite(s.at) && sampleAge >= -100 && sampleAge <= 60000) {
+    safe.sampleAt = Math.round(now - sampleAge);
+  }
   return safe;
+}
+
+function presentationSnapshot(snapshot, advance) {
+  if (!snapshot || !advance || !snapshot.playing || !Number.isFinite(snapshot.position)) return snapshot;
+  const now = serverNow();
+  const sampled = Number.isFinite(snapshot.serverAt) ? snapshot.serverAt : snapshot.sampleAt;
+  if (now === null || !Number.isFinite(sampled)) return snapshot;
+  const elapsed = Math.max(0, Math.min(60000, now - sampled));
+  const position = snapshot.position + elapsed;
+  // Copy instead of mutating: the cached position is the original sample and
+  // must also remain usable for offline recovery and subsequent corrections.
+  return Object.assign({}, snapshot, { position: Math.round(snapshot.duration > 0 ? Math.min(position, snapshot.duration) : position) });
+}
+
+function newerSnapshot(previous, next) {
+  if (!previous || previous.sessionId !== next.sessionId) return true;
+  if (previous.rev !== next.rev) return previous.rev < next.rev;
+  if (Number.isFinite(previous.receivedAt) && Number.isFinite(next.receivedAt)) return previous.receivedAt <= next.receivedAt;
+  const a = Number.isFinite(previous.serverAt) ? previous.serverAt : previous.sampleAt;
+  const b = Number.isFinite(next.serverAt) ? next.serverAt : next.sampleAt;
+  return !Number.isFinite(a) || !Number.isFinite(b) || a <= b;
 }
 
 async function publish() {
@@ -107,7 +243,7 @@ async function publish() {
   publishing = true;
   const current = generation;
   try {
-    while (dirty && state === 'open' && current === generation && session && !session.transfer && session.owner === identity().id) {
+    while (dirty && !recovering && state === 'open' && current === generation && session && !session.transfer && session.owner === identity().id) {
       dirty = false;
       let snapshot = nk.player.snapshot({ queue: false });
       const key = snapshot.sessionId + ':' + snapshot.queueRev;
@@ -173,7 +309,8 @@ async function updateProvider(d, snapshot) {
   }
   if (!snapshot) snapshot = { playing: false, queue: [], items: [], position: 0, duration: 0 };
   const ops = d.control ? ['play', 'pause', 'toggle', 'next', 'prev', 'seek', 'playItem', 'add', 'remove', 'move', 'clearUpcoming', 'replace', 'replacePage', 'mode'] : [];
-  const info = { name: d.name, platform: d.platform, connected, error: connected ? '' : !d.online ? '设备离线' : !d.control ? '禁止远程控制' : '播放设备离线', ops, actions: [], snapshot };
+  const info = { name: d.name, platform: d.platform, connected, error: connected ? '' : !d.online ? '设备离线' : !d.control ? '禁止远程控制' : '播放设备离线', ops, actions: [],
+    snapshot: presentationSnapshot(snapshot, connected && state === 'open' && session && !session.transfer) };
   if (providers.has(key)) await nk.player.session.update(providers.get(key), info);
   else {
     providers.set(key, await nk.player.session.registerProvider(Object.assign({}, info, { cast })));
@@ -186,7 +323,7 @@ async function fetchSnapshot(id) {
   const snapshot = await api('playback/' + id);
   if (current !== generation) return null;
   const previous = snapshots.get(id);
-  if (previous && previous.sessionId === snapshot.sessionId && previous.rev > snapshot.rev) return previous;
+  if (!newerSnapshot(previous, snapshot)) return previous;
   snapshots.set(id, snapshot);
   return snapshot;
 }
@@ -215,7 +352,7 @@ async function incomingSnapshot(id, lite) {
   if (!snapshot || snapshot.sessionId !== lite.sessionId || snapshot.queueRev !== lite.queueRev) {
     snapshot = await fetchSnapshot(id);
     update = snapshot;
-  } else if (snapshot.rev <= lite.rev) {
+  } else if (newerSnapshot(snapshot, lite)) {
     snapshot = Object.assign({}, snapshot, lite);
     snapshots.set(id, snapshot);
   } else return;
@@ -497,6 +634,8 @@ async function connect() {
     state = 'open';
     publishedQueue = '';
     lastError = '';
+    resetClock();
+    syncClock(true).catch(() => {});
     (async () => {
       await api('devices/' + identity().id, 'PATCH', identity());
       let value = await api('session');
@@ -522,6 +661,7 @@ async function connect() {
     if (current !== generation) return;
     state = value;
     if (value !== 'open') {
+      resetClock();
       settlePending('连接中断，执行结果未知');
       queueTransfers.clear();
       for (const sid of providers.values()) nk.player.session.update(sid, { connected: false, error: '服务器已断开' });
@@ -533,10 +673,14 @@ async function connect() {
     if (!e.willRetry && state !== 'suspended') {
       lastError = e.reason || '连接已关闭';
       ws = null;
+      resetClock();
     }
     refresh();
   };
-  if (timer === null) timer = setInterval(() => publish(), 10000);
+  if (timer === null) timer = setInterval(() => {
+    syncClock(false).catch(() => {});
+    publish();
+  }, 5000);
 }
 
 async function disconnect() {
@@ -548,6 +692,7 @@ async function disconnect() {
   session = null;
   lastSelectedOwner = '';
   state = 'closed';
+  resetClock();
   settlePending('连接已关闭');
   queueTransfers.clear();
   if (timer !== null) clearInterval(timer);
@@ -872,6 +1017,7 @@ nk.registerFeature({
       { type: 'text', text: '我的设备', size: 19, weight: 700 }
     ];
     if (lastError) children.push({ type: 'text', text: lastError, tone: 'sub' });
+    if (state === 'open') children.push({ type: 'text', text: clockStatus(), tone: 'sub' });
     if (config.url && state !== 'open' && !config.localOnly) children.push({ type: 'button', text: '切回本机独立播放', action: 'local' });
     if (nk.host.has('ui.qr')) children.push({ type: 'button', text: '读取配对二维码', action: 'scan' });
     if (state === 'open') {
@@ -993,6 +1139,7 @@ nk.registerFeature({
     if (e.type === 'foreground' || (e.type === 'network' && e.online)) {
       if (config.localOnly) return;
       if (!ws) return connect();
+      syncClock(true).catch(() => {});
       publish();
     }
   },
@@ -1005,8 +1152,15 @@ nk.registerFeature({
     const owner = session.owner;
     const s = owner === identity().id ? nk.player.snapshot({ queue: false }) : snapshots.get(owner);
     if (s && !command.expect) command.expect = { item: s.itemId, queueRev: s.queueRev };
-    if (owner === identity().id) return executeCommand(command, identity().id);
-    return request(owner, { kind: 'command', command });
+    const result = owner === identity().id ? await executeCommand(command, identity().id) : await request(owner, { kind: 'command', command });
+    if (!result || !result.snapshot) return result;
+    const response = Object.assign({}, result);
+    if (!session || session.owner !== owner || session.transfer || !newerSnapshot(snapshots.get(owner), result.snapshot)) {
+      delete response.snapshot;
+    } else {
+      response.snapshot = presentationSnapshot(result.snapshot, state === 'open');
+    }
+    return response;
   }
 });
 

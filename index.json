@@ -5,15 +5,15 @@
       "id": "connect",
       "name": "NEKOPLAY Connect",
       "type": "feature",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "author": "Caomei",
       "desc": "多设备共享同一播放会话，切换播放设备时无缝接力",
       "permissions": "network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate",
       "requires": "net.pair, net.session, device.identity, storage.secure, player.snapshot, player.items, player.execute, player.resolveTrack, player.remote@3, player.handoffTx, ui.prompt, ui.confirm, ui.choose",
       "url": "connect.js",
-      "sha256": "a983c9dd94ecdfc686eba98babc14308654031e53c0c53fc8ab38082a65f269e",
+      "sha256": "fb4a999248d031ff0fa3e338cf51c8954aeb67eee9c751b81cbff2a245f505dc",
       "api": 4,
-      "details": "在多端互联页面配对服务器，然后在原生播放设备面板切换声音输出设备。\n支持手动配置快照与加密账号迁移；账号迁移需要 HTTPS 服务器。"
+      "details": "在多端互联页面配对服务器，然后在原生播放设备面板切换声音输出设备。\n支持手动配置快照与加密账号迁移；账号迁移需要 HTTPS 服务器。\n支持服务器时钟校准，补偿控制端歌词和进度显示的网络延迟。"
     }
   ]
 }
