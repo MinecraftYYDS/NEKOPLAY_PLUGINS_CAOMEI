@@ -12,7 +12,9 @@ https://raw.githubusercontent.com/MinecraftYYDS/NEKOPLAY_PLUGINS_CAOMEI/main/ind
 
 ## 插件
 
-- **NEKOPLAY Connect**：通过自建中心服务器实现设备配对、跨设备控制、播放接力、离线续播、配置快照和账号迁移。需要支持相应插件底座接口的 NEKOPLAY 版本，以及自行运行的 NEKOPLAY Connect 服务端。
+- **NEKOPLAY Connect**：多个设备共享一个播放会话、歌曲及队列，选择播放设备时自动切换声音输出，其他在线设备可以继续操作共享会话。支持设备配对、离线接管、配置快照和账号迁移。需要支持 `player.remote@3` 等插件底座接口的 NEKOPLAY 版本，以及支持统一播放会话的新版 NEKOPLAY Connect 服务端。
+
+**0.2 升级顺序：** 先升级服务端（保留原数据目录），再更新所有客户端插件。旧版服务端不支持统一会话。
 
 服务器运行后，在插件的「多端互联」页面填写服务器地址和一次性配对码。账号迁移需要 HTTPS。
 

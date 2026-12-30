@@ -1,18 +1,18 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.1.0
+// @version 0.2.0
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
-// @requires net.pair, net.session, device.identity, storage.secure, player.snapshot, player.items, player.execute, player.resolveTrack, player.remote, player.handoffTx, ui.prompt, ui.confirm, ui.choose
+// @requires net.pair, net.session, device.identity, storage.secure, player.snapshot, player.items, player.execute, player.resolveTrack, player.remote@3, player.handoffTx, ui.prompt, ui.confirm, ui.choose
 // @author Caomei
-// @desc 通过自建服务器遥控其他设备、播放接力和跨端续播
-// @details 在多端互联页面配对服务器，然后在原生播放设备面板控制其他设备。
+// @desc 多设备共享同一播放会话，切换播放设备时无缝接力
+// @details 在多端互联页面配对服务器，然后在原生播放设备面板切换声音输出设备。
 // @details 支持手动配置快照与加密账号迁移；账号迁移需要 HTTPS 服务器。
 
 const required = ['net.pair', 'net.session', 'device.identity', 'storage.secure', 'player.snapshot',
-  'player.items', 'player.execute', 'player.resolveTrack', 'player.remote', 'player.handoffTx', 'ui.prompt', 'ui.confirm', 'ui.choose'];
+  'player.items', 'player.execute', 'player.resolveTrack', 'player.remote@3', 'player.handoffTx', 'ui.prompt', 'ui.confirm', 'ui.choose'];
 const supported = required.every(x => nk.host.has(x));
 const protocol = 'nk-connect.v1';
 let config = Object.assign({ url: '', name: '', control: true }, nk.store.get('connect') || {});
@@ -30,11 +30,19 @@ let timer = null;
 let updates = Promise.resolve();
 let commands = Promise.resolve();
 let publishedQueue = '';
+let session = null;
+let sessionReady = false;
+let silencePending = false;
+let selectionTimer = null;
+let lastSelectedOwner = '';
+let leaving = false;
 const providers = new Map();
+const castProviders = new Set();
 const snapshots = new Map();
 const pending = new Map();
 const transactions = new Map();
 const queueTransfers = new Map();
+const preparations = new Map();
 
 function identity() {
   const me = nk.device.identity();
@@ -84,13 +92,13 @@ function wireSnapshot(s) {
 }
 
 async function publish() {
-  if (state !== 'open') return;
+  if (state !== 'open' || !sessionReady || !session || session.transfer || session.owner !== identity().id) return;
   dirty = true;
   if (publishing) return;
   publishing = true;
   const current = generation;
   try {
-    while (dirty && state === 'open' && current === generation) {
+    while (dirty && state === 'open' && current === generation && session && !session.transfer && session.owner === identity().id) {
       dirty = false;
       let snapshot = nk.player.snapshot({ queue: false });
       const key = snapshot.sessionId + ':' + snapshot.queueRev;
@@ -141,16 +149,23 @@ function request(target, data, timeout) {
 
 async function updateProvider(d, snapshot) {
   const key = d.id;
-  if (!d.online) {
-    if (providers.has(key)) await nk.player.session.update(providers.get(key), { connected: false, error: '设备离线' });
-    return;
+  const isOwner = !!session && session.owner === key;
+  const owner = devices.find(x => session && x.id === session.owner);
+  const connected = !!d.online && !!d.control && (isOwner || !session || !session.owner || session.owner === identity().id || !!(owner && owner.online));
+  const cast = isOwner && nk.host.has('player.remote@3');
+  if (providers.has(key) && castProviders.has(key) !== cast) {
+    await nk.player.session.unregister(providers.get(key));
+    providers.delete(key);
+    castProviders.delete(key);
   }
-  if (!snapshot) return;
+  if (!snapshot) snapshot = { playing: false, queue: [], items: [], position: 0, duration: 0 };
   const ops = d.control ? ['play', 'pause', 'toggle', 'next', 'prev', 'seek', 'playItem', 'add', 'remove', 'move', 'clearUpcoming', 'replace', 'replacePage', 'mode'] : [];
-  const actions = d.control ? [{ id: 'here', label: '在此设备播放' }] : [];
-  const info = { name: d.name, platform: d.platform, connected: d.control, ops, actions, snapshot };
+  const info = { name: d.name, platform: d.platform, connected, error: connected ? '' : !d.online ? '设备离线' : !d.control ? '禁止远程控制' : '播放设备离线', ops, actions: [], snapshot };
   if (providers.has(key)) await nk.player.session.update(providers.get(key), info);
-  else providers.set(key, await nk.player.session.registerProvider(info));
+  else {
+    providers.set(key, await nk.player.session.registerProvider(Object.assign({}, info, { cast })));
+    if (cast) castProviders.add(key);
+  }
 }
 
 async function fetchSnapshot(id) {
@@ -170,20 +185,18 @@ async function updateDevices(list) {
     if (!devices.some(d => d.id === id)) {
       await nk.player.session.unregister(sid);
       providers.delete(id);
+      castProviders.delete(id);
       snapshots.delete(id);
     }
   }
-  for (const d of devices) {
-    let snapshot = snapshots.get(d.id);
-    try { snapshot = await fetchSnapshot(d.id); } catch (_) {}
-    await updateProvider(d, snapshot);
-  }
+  await reconcileSession();
   refresh();
 }
 
 async function incomingSnapshot(id, lite) {
+  if (!session || session.owner !== id) return;
   const d = devices.find(x => x.id === id);
-  if (!d || !d.online) return;
+  if (id !== identity().id && (!d || !d.online)) return;
   let snapshot = snapshots.get(id);
   let update = lite;
   if (!snapshot || snapshot.sessionId !== lite.sessionId || snapshot.queueRev !== lite.queueRev) {
@@ -193,8 +206,82 @@ async function incomingSnapshot(id, lite) {
     snapshot = Object.assign({}, snapshot, lite);
     snapshots.set(id, snapshot);
   } else return;
-  await updateProvider(d, providers.has(id) ? update : snapshot);
+  for (const device of devices) {
+    await updateProvider(device, providers.has(device.id) ? update : snapshot);
+  }
   refresh();
+}
+
+async function enforceSilence() {
+  if (silencePending || !sessionReady || !session || !session.owner) return;
+  const self = identity().id;
+  const frozen = [...transactions.values()].some(t => t.frozen);
+  if (session.owner === self && !frozen) return;
+  const local = nk.player.snapshot({ queue: false });
+  if (!local.playing && !(local.loading && local.want)) return;
+  silencePending = true;
+  try { await nk.player.execute({ op: 'pause' }); }
+  finally { silencePending = false; }
+}
+
+async function reconcileSession(force) {
+  if (!sessionReady || !session) return;
+  const self = identity().id;
+  await enforceSilence();
+  const owner = devices.find(d => d.id === session.owner);
+  const snapshotDevice = session.transfer ? session.source : session.owner;
+  let snapshot = snapshotDevice === self ? wireSnapshot(nk.player.snapshot({ queue: true })) : snapshots.get(snapshotDevice);
+  if (snapshotDevice && (snapshotDevice !== self || session.transfer)) {
+    try { snapshot = await fetchSnapshot(snapshotDevice); } catch (_) {}
+  }
+  const ownerChanged = lastSelectedOwner !== session.owner;
+  if (ownerChanged || force) {
+    const target = await nk.player.session.target();
+    const selected = [...providers].find(([, sid]) => target.kind === 'remote' && sid === target.session);
+    if (selected && (selected[0] !== session.owner || force)) {
+      await nk.player.session.unregister(selected[1]);
+      providers.delete(selected[0]);
+      castProviders.delete(selected[0]);
+    }
+    if (owner && providers.has(owner.id)) {
+      await nk.player.session.unregister(providers.get(owner.id));
+      providers.delete(owner.id);
+      castProviders.delete(owner.id);
+    }
+    lastSelectedOwner = session.owner;
+  }
+  for (const d of devices.filter(d => d.id !== session.owner)) await updateProvider(d, snapshot);
+  if (owner) await updateProvider(owner, snapshot);
+  refresh();
+}
+
+async function applySession(value) {
+  if (!value || session && value.epoch < session.epoch) return;
+  if (!value.owner && !leaving && state === 'open') {
+    try { value = await api('session', 'POST', { op: 'claim' }); }
+    catch (_) { value = await api('session'); }
+  }
+  const changed = !session || value.owner !== session.owner;
+  session = value;
+  sessionReady = true;
+  if ((changed || !value.transfer) && value.owner === identity().id) {
+    publishedQueue = '';
+    publish();
+  }
+  await reconcileSession();
+}
+
+async function syncOp(op, data) {
+  const result = await api('session', 'POST', Object.assign({ op }, data));
+  await queueSession(result);
+  return result;
+}
+
+function queueSession(value) {
+  const current = generation;
+  const work = updates.catch(() => {}).then(() => current === generation ? applySession(value) : null);
+  updates = work;
+  return work;
 }
 
 async function executeCommand(cmd, from) {
@@ -234,18 +321,80 @@ async function handleRequest(data, from) {
   }
   if (!config.control) return failure('本机已禁止远程控制');
   if (data.kind === 'command') {
-    if (transactions.size) return failure('本机正在进行播放接力');
+    if (!sessionReady || !session || session.owner !== identity().id || session.transfer || transactions.size) return failure('本机不是当前播放设备或正在接力');
     return executeCommand(data.command, from);
+  }
+  const live = await api('session');
+  if (!live.transfer || live.transfer !== data.transfer || live.actor !== from) return failure('接力事务已失效');
+  if (data.kind === 'prepare') {
+    if (live.phase !== 'preparing' || live.target !== identity().id) return failure('接力目标不匹配');
+    if (transactions.size) return failure('目标设备存在未确认的接力事务');
+    const snapshot = await fetchSnapshot(live.source);
+    if (!snapshot || snapshot.sessionId !== data.sessionId || snapshot.queueRev !== data.queueRev || snapshot.itemId !== data.itemId) return failure('当前曲目或队列已变化');
+    if (!snapshot.track) {
+      const txId = 'idle:' + live.transfer;
+      preparations.set(live.transfer, txId);
+      return { ok: true, txId };
+    }
+    let tracks = refs(snapshot);
+    let p = tracks[snapshot.index] && await nk.player.handoff.prepareTx({ tracks, index: snapshot.index, ttl: 120000 });
+    if (!p || !p.ok || p.warning === 'trial_only') {
+      if (p && p.ok) await nk.player.handoff.abort({ txId: p.txId });
+      tracks = await playableRefs(snapshot);
+      if (!tracks[snapshot.index]) return failure('目标设备无法解析这首歌');
+      p = await nk.player.handoff.prepareTx({ tracks, index: snapshot.index, ttl: 120000 });
+    }
+    if (!p.ok) return p;
+    if (p.warning === 'trial_only') {
+      await nk.player.handoff.abort({ txId: p.txId });
+      return failure('目标设备只能试听这首歌');
+    }
+    preparations.set(live.transfer, p.txId);
+    return { ok: true, txId: p.txId };
+  }
+  if (data.kind === 'commit' || data.kind === 'cancelTarget') {
+    const txId = preparations.get(live.transfer);
+    if (live.target !== identity().id || !txId || txId !== data.txId) return failure('目标事务不存在');
+    if (data.kind === 'cancelTarget') {
+      if (txId.startsWith('idle:')) {
+        preparations.delete(live.transfer);
+        return { ok: true };
+      }
+      const status = await nk.player.handoff.status(txId, 'target');
+      if (status.state === 'committed' || status.state === 'committing') return { ok: false, uncertain: true, message: '目标设备可能已开始播放' };
+      const result = await nk.player.handoff.abort({ txId, role: 'target' });
+      if (result.ok) preparations.delete(live.transfer);
+      return result;
+    }
+    if (live.phase !== 'committing' || live.owner !== identity().id) return failure('服务器尚未授权播放');
+    await queueSession(live);
+    if (txId.startsWith('idle:')) {
+      const result = await nk.player.execute({ op: 'pause' });
+      preparations.delete(live.transfer);
+      return { ok: result.ok, message: result.message };
+    }
+    const result = await nk.player.handoff.commit({ txId, snapshot: data.snapshot });
+    if (result.ok) {
+      preparations.delete(live.transfer);
+      return { ok: true };
+    }
+    const status = await nk.player.handoff.status(txId, 'target');
+    if (status.state === 'committed') return { ok: true };
+    return { ok: false, uncertain: !['failed', 'aborted', 'expired'].includes(status.state), message: result.message || result.reason || '目标播放失败' };
   }
   const txId = data.txId;
   if (data.kind === 'freeze') {
-    if (transferring) return failure('本机正在进行播放接力');
+    if (live.phase !== 'preparing' || live.source !== identity().id) return failure('原播放设备不匹配');
     const before = nk.player.snapshot({ queue: false });
     if (before.sessionId !== data.sessionId || before.itemId !== data.itemId || before.queueRev !== data.queueRev) return failure('播放队列已经变化，请重试');
     const existing = transactions.get(txId);
     if (existing && existing.from !== from) return failure('事务不匹配');
     if (!existing && [...transactions.values()].some(t => t.frozen)) return failure('已有待确认的播放接力，请在插件页面解除接力锁定');
     transactions.set(txId, { from, frozen: true });
+    if (txId === 'idle:' + live.transfer && !before.track) {
+      transactions.set(txId, { from, frozen: true, item: data.itemId, queueRev: data.queueRev });
+      return { ok: true, wasPlaying: false, position: 0, index: 0 };
+    }
     const f = await nk.player.handoff.freeze({ txId, expect: { item: data.itemId, queueRev: data.queueRev } });
     if (!f.ok) { transactions.delete(txId); return f; }
     transactions.set(txId, { from, frozen: true, item: data.itemId, queueRev: data.queueRev });
@@ -259,14 +408,18 @@ async function handleRequest(data, from) {
   const tx = transactions.get(txId);
   if (!tx || tx.from !== from) return failure('事务不存在或已结束');
   if (data.kind === 'abort') {
+    if (live.phase !== 'rolling_back' || live.owner !== identity().id) return failure('尚未恢复原设备的播放授权');
+    await queueSession(live);
     const current = nk.player.snapshot({ queue: false });
     const resume = current.itemId === tx.item && current.queueRev === tx.queueRev && !current.playing;
-    const r = await nk.player.handoff.abort({ txId, role: 'source', resume });
     transactions.delete(txId);
+    if (txId.startsWith('idle:')) return { ok: true };
+    const r = await nk.player.handoff.abort({ txId, role: 'source', resume });
     publish();
     return r;
   }
   if (data.kind === 'complete') {
+    if (live.phase !== 'committing' || live.source !== identity().id) return failure('事务尚未提交');
     transactions.delete(txId);
     return { ok: true };
   }
@@ -301,6 +454,11 @@ async function receive(data) {
     const work = updates.catch(() => {}).then(() => current === generation ? incomingSnapshot(m.from, m.data) : null);
     updates = work;
     await work;
+  } else if (m.type === 'session.update') {
+    const current = generation;
+    const work = updates.catch(() => {}).then(() => current === generation ? applySession(m.data) : null);
+    updates = work;
+    await work;
   }
 }
 
@@ -318,8 +476,21 @@ async function connect() {
     state = 'open';
     publishedQueue = '';
     lastError = '';
-    api('devices/' + identity().id, 'PATCH', identity()).catch(e => { lastError = errorText(e); refresh(); });
-    publish();
+    (async () => {
+      await api('devices/' + identity().id, 'PATCH', identity());
+      let value = await api('session');
+      if (!value.owner) {
+        try { value = await api('session', 'POST', { op: 'claim' }); }
+        catch (_) { value = await api('session'); }
+      }
+      if (current !== generation) return;
+      await queueSession(value);
+      const list = await api('devices');
+      const work = updates.catch(() => {}).then(() => current === generation ? updateDevices(list) : null);
+      updates = work;
+      await work;
+      publish();
+    })().catch(e => { lastError = '需要支持统一播放会话的新版 Connect 服务端：' + errorText(e); refresh(); });
     refresh();
   };
   socket.onMessage = (data, binary) => {
@@ -352,14 +523,23 @@ async function disconnect() {
   if (ws) ws.close();
   ws = null;
   publishedQueue = '';
+  sessionReady = false;
+  session = null;
+  lastSelectedOwner = '';
   state = 'closed';
   settlePending('连接已关闭');
   queueTransfers.clear();
   if (timer !== null) clearInterval(timer);
   timer = null;
+  if (selectionTimer !== null) clearTimeout(selectionTimer);
+  selectionTimer = null;
   await updates.catch(() => {});
+  session = null;
+  sessionReady = false;
+  lastSelectedOwner = '';
   for (const sid of providers.values()) await nk.player.session.unregister(sid);
   providers.clear();
+  castProviders.clear();
   snapshots.clear();
   devices = [];
 }
@@ -387,7 +567,7 @@ async function pair(scanned) {
   config.url = url;
   try {
     const info = await api('info', 'GET', undefined, true);
-    if (info.protocol !== protocol) throw new Error('服务器协议不兼容');
+    if (info.protocol !== protocol || !info.syncSession) throw new Error('需要新版 Connect 服务端（统一播放会话）');
     const result = await api('pair', 'POST', Object.assign(identity(), { code: code.trim() }), true);
     await nk.secureStorage.set('connectToken', result.token);
     save();
@@ -415,74 +595,81 @@ async function playableRefs(snapshot) {
   return tracks;
 }
 
-async function showLocalAfterHandoff(d) {
-  const target = await nk.player.session.target();
-  const sid = providers.get(d.id);
-  if (!sid || target.kind !== 'remote' || target.session !== sid) return;
-  const work = updates.catch(() => {}).then(async () => {
-    if (providers.get(d.id) !== sid) return;
-    await nk.player.session.unregister(sid, { message: '播放已接力到本机' });
-    providers.delete(d.id);
-    const current = devices.find(x => x.id === d.id);
-    if (current) await updateProvider(current, snapshots.get(d.id));
-  });
-  updates = work;
-  await work;
+async function callDevice(id, data) {
+  if (id !== identity().id) return request(id, data, 45000);
+  try { return await handleRequest(data, id); }
+  catch (e) { return { ok: false, uncertain: true, message: errorText(e) }; }
 }
 
-async function handoff(d) {
-  if (transferring) return failure('已有播放接力正在进行');
+async function handoff(target) {
+  if (!sessionReady || !session || state !== 'open') return failure('服务器未连接或需要更新');
+  if (target === session.owner) return { ok: true };
+  if (transferring || session.transfer) return failure('已有播放接力正在进行');
   transferring = true;
-  let p = null;
+  let transfer = null;
+  let txId = null;
+  let activated = false;
   try {
-    const s = await fetchSnapshot(d.id);
-    if (!s || !s.track) return failure('没有可以接力的曲目');
-    let tracks = refs(s);
-    if (!d.online) {
-      tracks = await playableRefs(s);
-      if (!tracks[s.index]) return failure('当前歌曲无法在其他设备解析');
-      const result = await nk.player.handoff.takeover({ tracks, index: s.index, position: s.position, mode: s.mode });
-      if (result.ok) await showLocalAfterHandoff(d);
-      return result;
-    }
-    if (tracks[s.index]) p = await nk.player.handoff.prepareTx({ tracks, index: s.index, ttl: 120000 });
-    if (!p || !p.ok || p.warning === 'trial_only') {
-      if (p && p.ok) await nk.player.handoff.abort({ txId: p.txId });
-      tracks = await playableRefs(s);
-      if (!tracks[s.index]) return failure('当前歌曲无法在其他设备解析');
-      p = await nk.player.handoff.prepareTx({ tracks, index: s.index, ttl: 120000 });
-    }
-    if (!p.ok) return p;
-    if (p.warning === 'trial_only') {
-      await nk.player.handoff.abort({ txId: p.txId });
-      return failure('目标设备只能试听该曲目');
-    }
-    const frozen = await request(d.id, { kind: 'freeze', txId: p.txId, sessionId: s.sessionId, itemId: s.itemId, queueRev: s.queueRev }, 30000);
-    if (!frozen.ok) {
-      await nk.player.handoff.abort({ txId: p.txId });
-      if (frozen.uncertain) await request(d.id, { kind: 'abort', txId: p.txId }, 30000);
-      return frozen;
-    }
-    let committed = await nk.player.handoff.commit({ txId: p.txId, snapshot: frozen });
+    const source = session.owner;
+    if (target !== identity().id && !devices.some(d => d.id === target && d.online && d.control)) return failure('目标设备离线或禁止控制');
+    if (source === identity().id) await publish();
+    const s = await fetchSnapshot(source);
+    if (!s) return failure('尚未收到当前设备的播放状态');
+    transfer = await syncOp('begin', { target, epoch: session.epoch });
+    const expected = { transfer: transfer.transfer, sessionId: s.sessionId, itemId: s.itemId, queueRev: s.queueRev };
+    const prepared = await callDevice(target, Object.assign({ kind: 'prepare' }, expected));
+    if (!prepared.ok) throw new Error(prepared.message || '目标设备准备失败');
+    txId = prepared.txId;
+    const frozen = await callDevice(source, Object.assign({ kind: 'freeze', txId }, expected));
+    if (!frozen.ok) throw new Error(frozen.message || '原设备未确认停止');
+    // From this moment on, never resume the source unless the target is confirmed stopped.
+    activated = true;
+    await syncOp('activate', { transfer: transfer.transfer });
+    const committed = await callDevice(target, { kind: 'commit', txId, transfer: transfer.transfer, snapshot: frozen });
     if (!committed.ok) {
-      const status = await nk.player.handoff.status(p.txId);
-      if (status.state === 'committed') committed = { ok: true };
-      else if (status.state === 'failed' || status.state === 'aborted' || status.state === 'expired') {
-        await request(d.id, { kind: 'abort', txId: p.txId }, 30000);
-      } else return failure('接力结果未知，请检查两台设备的播放状态');
+      if (committed.uncertain) return failure('接力结果未知，保留目标设备的播放权限，请检查设备状态');
+      activated = false;
+      throw new Error(committed.message || '目标设备播放失败');
     }
-    if (committed.ok) {
-      await request(d.id, { kind: 'complete', txId: p.txId });
-      publish();
-      await showLocalAfterHandoff(d);
-    }
-    return committed;
+    await callDevice(source, { kind: 'complete', txId, transfer: transfer.transfer });
+    await syncOp('finish', { transfer: transfer.transfer });
+    return { ok: true };
   } catch (e) {
+    if (transfer && !activated) {
+      try {
+        if (txId) await callDevice(transfer.target, { kind: 'cancelTarget', txId, transfer: transfer.transfer });
+        await syncOp('rollback', { transfer: transfer.transfer });
+        if (txId) await callDevice(transfer.source, { kind: 'abort', txId, transfer: transfer.transfer });
+        await syncOp('finish', { transfer: transfer.transfer });
+      } catch (_) { return failure('接力中断，无法确认事务状态，请检查设备'); }
+    }
     return failure(errorText(e));
   } finally {
     transferring = false;
+    const work = updates.catch(() => {}).then(() => reconcileSession(true));
+    updates = work;
+    await work.catch(() => {});
     refresh();
   }
+}
+
+async function recoverSession() {
+  if (!session || session.owner === identity().id) return failure('本机已经是播放设备');
+  const previous = session.owner;
+  if (!await nk.ui.confirm('接管离线播放设备？', '请确认原设备已彻底停止播放。不能确认时，请等待它重新上线。', { danger: true })) return failure('已取消');
+  let snapshot;
+  try { snapshot = await fetchSnapshot(previous); } catch (_) {}
+  await syncOp('recover', { epoch: session.epoch });
+  if (snapshot && snapshot.track) {
+    const tracks = await playableRefs(snapshot);
+    if (tracks[snapshot.index]) {
+      if (snapshot.playing) return nk.player.handoff.takeover({ tracks, index: snapshot.index, position: snapshot.position, mode: snapshot.mode });
+      const result = await nk.player.handoff.prepare({ tracks, index: snapshot.index, position: snapshot.position, mode: snapshot.mode });
+      publish();
+      return result;
+    }
+  }
+  return { ok: true };
 }
 
 async function chooseDevice(title, onlineOnly) {
@@ -572,11 +759,18 @@ nk.registerFeature({
       if (nk.host.has('accounts.migrate')) children.push({ type: 'button', text: '迁移音源账号', action: 'account' });
       children.push({ type: 'button', text: '同步文件', action: 'files' });
     }
-    if (transactions.size) children.push({ type: 'button', text: '解除接力锁定', action: 'unlock' });
-    for (const d of devices) {
-      const s = snapshots.get(d.id);
-      children.push({ type: 'item', title: d.name, sub: (d.online ? '在线' : '离线') + (s && s.track ? ' · ' + s.track.title : ''),
-        trailing: transferring ? '接力中' : '在此设备播放', action: 'handoff', payload: { id: d.id } });
+    if (session && session.transfer) children.push({ type: 'text', text: '正在切换播放设备 · ' + session.phase, tone: 'sub' });
+    if (session && session.transfer && !transferring && (session.actor === identity().id || session.owner === identity().id)) children.push({ type: 'button', text: '处理未完成接力', action: 'resolve' });
+    if (session && session.owner && session.owner !== identity().id && !devices.some(d => d.id === session.owner && d.online)) children.push({ type: 'button', text: '接管离线设备', action: 'recover' });
+    if (transactions.size && !(session && session.transfer)) children.push({ type: 'button', text: '解除接力锁定', action: 'unlock' });
+    const current = session && session.owner === identity().id ? nk.player.snapshot({ queue: false }) : session && snapshots.get(session.owner);
+    if (current && current.track) children.push({ type: 'text', text: current.track.title + ' · ' + (current.playing ? '播放中' : '暂停'), size: 18 });
+    for (const d of [Object.assign(identity(), { online: state === 'open' }), ...devices]) {
+      const owner = session && session.owner === d.id;
+      const item = { type: 'item', title: d.name, sub: !d.online ? '离线' : owner ? '当前播放设备' : '在线',
+        trailing: owner ? '当前设备' : transferring ? '接力中' : d.online ? '切换到此设备' : '离线' };
+      if (d.online && !owner) Object.assign(item, { action: 'handoff', payload: { id: d.id } });
+      children.push(item);
     }
     return { type: 'column', gap: 12, children };
   },
@@ -588,10 +782,15 @@ nk.registerFeature({
       else if (action === 'reconnect') { await disconnect(); await connect(); }
       else if (action === 'unpair') {
         if (!await nk.ui.confirm('解除配对？', '将撤销本机的服务器凭证。')) return {};
+        leaving = true;
+        if (session && session.owner === identity().id && !session.transfer && state === 'open') {
+          await nk.player.execute({ op: 'pause' });
+          await syncOp('release');
+        }
         if (token) {
           try { await api('devices/' + identity().id, 'DELETE'); }
           catch (e) {
-            if (e.status !== 401 && !await nk.ui.confirm('服务器无法撤销凭证', '是否仍清除本机配对？之后可在服务器管理页面移除旧设备。')) return {};
+            if (e.status !== 401 && !await nk.ui.confirm('服务器无法撤销凭证', '是否仍清除本机配对？之后可在服务器管理页面移除旧设备。')) { leaving = false; return {}; }
           }
         }
         await disconnect();
@@ -600,6 +799,7 @@ nk.registerFeature({
         token = '';
         config.url = '';
         save();
+        leaving = false;
       } else if (action === 'control' || action === 'rename') {
         if (action === 'control') config.control = !!payload.value;
         else {
@@ -610,6 +810,14 @@ nk.registerFeature({
         if (token) await api('devices/' + identity().id, 'PATCH', identity());
       } else if (action === 'unlock') {
         if (await nk.ui.confirm('解除接力锁定？', '请先确认另一台设备的播放状态。解除后不会自动恢复本机播放。')) transactions.clear();
+      } else if (action === 'resolve') {
+        if (await nk.ui.confirm('结束未完成的接力？', '保留服务器当前授权的播放设备。请先确认其他设备已停止播放。', { danger: true })) {
+          await syncOp('resolve', { epoch: session.epoch });
+          transactions.clear();
+        }
+      } else if (action === 'recover') {
+        const result = await recoverSession();
+        return { toast: result.ok ? '已接管播放会话' : result.message || result.reason || '接管失败' };
       } else if (action === 'code') {
         const r = await api('pair/code', 'POST');
         if (nk.host.has('ui.qr')) await nk.ui.qr.show(config.url + '?code=' + r.code, { title: '添加设备', code: r.code, sub: '五分钟内有效' });
@@ -618,15 +826,37 @@ nk.registerFeature({
       else if (action === 'account') await sendAccount();
       else if (action === 'files') await receiveFile();
       else if (action === 'handoff') {
-        const d = devices.find(x => x.id === payload.id);
-        if (!d) return { toast: '设备不存在' };
-        const result = await handoff(d);
+        const result = await handoff(payload.id);
         return { toast: result.ok ? '播放接力完成' : result.message || result.reason || '接力失败' };
       }
       return {};
-    } catch (e) { return { toast: errorText(e) }; }
+    } catch (e) { leaving = false; return { toast: errorText(e) }; }
   },
-  onPlayerChange() { if (supported) publish(); },
+  onPlayerChange() {
+    if (!supported) return;
+    enforceSilence().catch(e => { lastError = errorText(e); refresh(); });
+    publish();
+  },
+  onSessionTarget() {
+    if (!supported || !sessionReady || transferring || !session || session.transfer) return;
+    if (selectionTimer !== null) clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(async () => {
+      selectionTimer = null;
+      try {
+        const target = await nk.player.session.target();
+        const entry = [...providers].find(([, sid]) => sid === target.session);
+        const id = target.kind === 'local' ? identity().id : entry && entry[0];
+        if (!id || id === session.owner) return;
+        const result = await handoff(id);
+        if (!result.ok) {
+          nk.ui.toast(result.message || '播放设备切换失败');
+          const work = updates.catch(() => {}).then(() => reconcileSession(true));
+          updates = work;
+          await work;
+        }
+      } catch (e) { nk.ui.toast(errorText(e)); }
+    }, 150);
+  },
   onLifecycle(e) {
     if (!supported) return;
     if (e.type === 'disable' || e.type === 'uninstall') return disconnect();
@@ -636,19 +866,16 @@ nk.registerFeature({
     }
   },
   async onRemoteCommand(cmd) {
+    if (!sessionReady || !session || session.transfer || state !== 'open') return failure('播放会话未连接或正在切换');
     const entry = [...providers].find(([, sid]) => sid === cmd.session);
     if (!entry) return failure('设备不存在');
-    const d = devices.find(x => x.id === entry[0]);
-    if (!d || !d.control) return failure('设备不允许远程控制');
-    if (cmd.op === 'action' && cmd.id === 'here') {
-      handoff(d).then(result => nk.ui.toast(result.ok ? '播放接力完成' : result.message || result.reason || '接力失败'));
-      return { ok: true };
-    }
     const command = Object.assign({}, cmd);
     delete command.session;
-    const s = snapshots.get(d.id);
+    const owner = session.owner;
+    const s = owner === identity().id ? nk.player.snapshot({ queue: false }) : snapshots.get(owner);
     if (s && !command.expect) command.expect = { item: s.itemId, queueRev: s.queueRev };
-    return request(d.id, { kind: 'command', command });
+    if (owner === identity().id) return executeCommand(command, identity().id);
+    return request(owner, { kind: 'command', command });
   }
 });
 
