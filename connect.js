@@ -1,7 +1,7 @@
 // @id connect
 // @name NEKOPLAY Connect
 // @type feature
-// @version 0.2.1
+// @version 0.2.2
 // @api 4
 // @background true
 // @permissions network, lan, storage, player.control, player.remote, backup.snapshot, accounts.migrate
@@ -15,7 +15,7 @@ const required = ['net.pair', 'net.session', 'device.identity', 'storage.secure'
   'player.items', 'player.execute', 'player.resolveTrack', 'player.remote@3', 'player.handoffTx', 'ui.prompt', 'ui.confirm', 'ui.choose'];
 const supported = required.every(x => nk.host.has(x));
 const protocol = 'nk-connect.v1';
-let config = Object.assign({ url: '', name: '', control: true }, nk.store.get('connect') || {});
+let config = Object.assign({ url: '', name: '', control: true, localOnly: false }, nk.store.get('connect') || {});
 let token = '';
 let ws = null;
 let state = 'closed';
@@ -36,6 +36,7 @@ let silencePending = false;
 let selectionTimer = null;
 let lastSelectedOwner = '';
 let leaving = false;
+let recovering = false;
 const providers = new Map();
 const castProviders = new Set();
 const snapshots = new Map();
@@ -92,7 +93,7 @@ function wireSnapshot(s) {
 }
 
 async function publish() {
-  if (state !== 'open' || !sessionReady || !session || session.transfer || session.owner !== identity().id) return;
+  if (recovering || state !== 'open' || !sessionReady || !session || session.transfer || session.owner !== identity().id) return;
   dirty = true;
   if (publishing) return;
   publishing = true;
@@ -465,7 +466,7 @@ async function receive(data) {
 }
 
 async function connect() {
-  if (!supported || !config.url || ws) return;
+  if (!supported || !config.url || config.localOnly || ws) return;
   token = await nk.secureStorage.get('connectToken');
   if (!token) return;
   const current = ++generation;
@@ -565,6 +566,7 @@ async function pair(scanned) {
   if (!code) code = await nk.ui.prompt('一次性配对码', { hint: '从服务器管理页面获取' });
   if (!code) return;
   const previousUrl = config.url;
+  const previousLocalOnly = config.localOnly;
   await disconnect();
   config.url = url;
   try {
@@ -572,9 +574,11 @@ async function pair(scanned) {
     if (info.protocol !== protocol || !info.syncSession) throw new Error('需要新版 Connect 服务端（统一播放会话）');
     const result = await api('pair', 'POST', Object.assign(identity(), { code: code.trim() }), true);
     await nk.secureStorage.set('connectToken', result.token);
+    config.localOnly = false;
     save();
   } catch (e) {
     config.url = previousUrl;
+    config.localOnly = previousLocalOnly;
     await connect();
     throw e;
   }
@@ -603,18 +607,54 @@ async function callDevice(id, data) {
   catch (e) { return { ok: false, uncertain: true, message: errorText(e) }; }
 }
 
+async function refreshSessionState() {
+  const value = await api('session');
+  const list = await api('devices');
+  await queueSession(value);
+  const current = generation;
+  const work = updates.catch(() => {}).then(() => current === generation ? updateDevices(list) : null);
+  updates = work;
+  await work;
+}
+
+function ownerOffline() {
+  return session && session.owner && session.owner !== identity().id &&
+    !devices.some(d => d.id === session.owner && d.online);
+}
+
+async function localPlayback() {
+  if (config.localOnly) return { ok: true };
+  if (!await nk.ui.confirm('切回本机独立播放？', '当前无法连接同步服务器。确认原设备已停止播放后，可以暂时使用本机，之后重新连接即可恢复多端同步。', { danger: true })) return failure('已取消');
+  config.localOnly = true;
+  save();
+  await disconnect();
+  transactions.clear();
+  preparations.clear();
+  lastError = '';
+  refresh();
+  return { ok: true, message: '已切回本机独立播放' };
+}
+
 async function handoff(target) {
+  const self = identity().id;
+  if (target === self && state !== 'open') return localPlayback();
   if (!sessionReady || !session || state !== 'open') return failure('服务器未连接或需要更新');
-  if (target === session.owner) return { ok: true };
-  if (transferring || session.transfer) return failure('已有播放接力正在进行');
+  if (transferring) return failure('已有播放接力正在进行');
   transferring = true;
   let transfer = null;
   let txId = null;
   let activated = false;
   try {
+    // Online/offline notifications can arrive just after the user's selection.
+    // Get authoritative state before deciding between normal and offline handoff.
+    await refreshSessionState();
+    if (target === session.owner) return { ok: true };
+    if (target === self && ownerOffline()) return await recoverSession();
+    if (session.transfer) return failure('已有播放接力正在进行');
     const source = session.owner;
-    if (target !== identity().id && !devices.some(d => d.id === target && d.online && d.control)) return failure('目标设备离线或禁止控制');
-    if (source === identity().id) await publish();
+    if (ownerOffline()) return failure('当前播放设备已离线，请先切回本机');
+    if (target !== self && !devices.some(d => d.id === target && d.online && d.control)) return failure('目标设备离线或禁止控制');
+    if (source === self) await publish();
     const s = await fetchSnapshot(source);
     if (!s) return failure('尚未收到当前设备的播放状态');
     transfer = await syncOp('begin', { target, epoch: session.epoch });
@@ -645,6 +685,18 @@ async function handoff(target) {
         await syncOp('finish', { transfer: transfer.transfer });
       } catch (_) { return failure('接力中断，无法确认事务状态，请检查设备'); }
     }
+    if (!activated && target === self) {
+      if (state !== 'open') return await localPlayback();
+      // A device can disappear in the interval between refresh and begin.
+      // Retry only the offline recovery path, never replay a normal transfer.
+      try {
+        await refreshSessionState();
+        if (session.owner === self) return { ok: true };
+        if (ownerOffline()) return await recoverSession();
+        if (session.transfer) return failure('已有播放接力正在进行');
+      } catch (_) {}
+    }
+    if (e.status === 409) return failure('播放会话已变化，请重新选择播放设备');
     return failure(errorText(e));
   } finally {
     transferring = false;
@@ -657,21 +709,68 @@ async function handoff(target) {
 
 async function recoverSession() {
   if (!session || session.owner === identity().id) return failure('本机已经是播放设备');
+  if (!ownerOffline()) return failure('原播放设备已恢复在线，请重新切换');
   const previous = session.owner;
-  if (!await nk.ui.confirm('接管离线播放设备？', '请确认原设备已彻底停止播放。不能确认时，请等待它重新上线。', { danger: true })) return failure('已取消');
+  if (!await nk.ui.confirm('切回本机播放？', '原播放设备已离线。请确认原设备已停止播放，本机将尝试从最后同步的进度续播。', { danger: true })) return failure('已取消');
+  if (session.owner !== previous || !ownerOffline()) return failure('播放设备已变化，请重新切换');
+  // The existing server only permits recovery when the old owner is offline
+  // and no live transfer actor can still activate a different device.
+  if (session.transfer && session.actor === identity().id) await syncOp('resolve', { epoch: session.epoch });
+  if (session.transfer && devices.some(d => d.id === session.actor && d.online)) return failure('另一台设备仍在处理接力，请在该设备结束接力后重试');
+  const epoch = session.epoch;
   let snapshot;
   try { snapshot = await fetchSnapshot(previous); } catch (_) {}
-  await syncOp('recover', { epoch: session.epoch });
-  if (snapshot && snapshot.track) {
-    const tracks = await playableRefs(snapshot);
-    if (tracks[snapshot.index]) {
-      if (snapshot.playing) return nk.player.handoff.takeover({ tracks, index: snapshot.index, position: snapshot.position, mode: snapshot.mode });
-      const result = await nk.player.handoff.prepare({ tracks, index: snapshot.index, position: snapshot.position, mode: snapshot.mode });
+  let prepared;
+  let claimed = false;
+  recovering = true;
+  try {
+    try {
+      if (snapshot && snapshot.track) {
+        let tracks = refs(snapshot);
+        if (tracks[snapshot.index]) prepared = await nk.player.handoff.prepareTx({ tracks, index: snapshot.index, ttl: 120000 });
+        if (!prepared || !prepared.ok || prepared.warning === 'trial_only') {
+          if (prepared && prepared.ok) await nk.player.handoff.abort({ txId: prepared.txId, role: 'target' });
+          prepared = null;
+          tracks = await playableRefs(snapshot);
+          if (tracks[snapshot.index]) prepared = await nk.player.handoff.prepareTx({ tracks, index: snapshot.index, ttl: 120000 });
+        }
+        if (prepared && prepared.warning === 'trial_only') {
+          await nk.player.handoff.abort({ txId: prepared.txId, role: 'target' });
+          prepared = null;
+        }
+      }
+    } catch (_) {
+      if (prepared && prepared.ok) {
+        try { await nk.player.handoff.abort({ txId: prepared.txId, role: 'target' }); } catch (_) {}
+      }
+      prepared = null;
+    }
+    if (!session || session.epoch !== epoch || session.owner !== previous || !ownerOffline()) throw new Error('播放设备已变化，请重新切换');
+    await syncOp('recover', { epoch });
+    claimed = true;
+    transactions.clear();
+    preparations.clear();
+    if (prepared && prepared.ok) {
+      const result = await nk.player.handoff.commit({ txId: prepared.txId, snapshot: {
+        wasPlaying: !!(snapshot.playing || snapshot.loading && snapshot.want), position: snapshot.position, index: snapshot.index, mode: snapshot.mode
+      } });
+      if (result.ok) return { ok: true, message: '已切回本机并恢复播放进度' };
+      return { ok: true, message: '已切回本机，但暂时无法恢复原设备的歌曲' };
+    }
+    return { ok: true, message: snapshot && snapshot.track ? '已切回本机，但原歌曲无法播放，请在本机选择歌曲' : '已切回本机播放' };
+  } catch (e) {
+    if (!claimed && prepared && prepared.ok) {
+      try { await nk.player.handoff.abort({ txId: prepared.txId, role: 'target' }); } catch (_) {}
+    }
+    if (claimed) return { ok: true, message: '已切回本机，但原播放进度恢复失败' };
+    throw e;
+  } finally {
+    recovering = false;
+    if (claimed) {
+      publishedQueue = '';
       publish();
-      return result;
     }
   }
-  return { ok: true };
 }
 
 async function chooseDevice(title, onlineOnly) {
@@ -742,10 +841,10 @@ nk.registerFeature({
     if (!supported) return { type: 'text', text: '需要更新 NEKOPLAY：当前版本缺少多设备互联接口。' };
     const children = [
       { type: 'text', text: 'NEKOPLAY Connect', size: 26, weight: 800 },
-      { type: 'text', text: state === 'open' ? '已连接 · ' + config.url : '未连接 · ' + (config.url || '请先配对服务器'), tone: 'sub' },
+      { type: 'text', text: config.localOnly ? '本机独立播放 · 多端同步已暂停' : state === 'open' ? '已连接 · ' + config.url : '未连接 · ' + (config.url || '请先配对服务器'), tone: 'sub' },
       { type: 'row', gap: 8, children: [
         { type: 'button', text: '配对服务器', primary: true, action: 'pair' },
-        { type: 'button', text: '重新连接', action: 'reconnect' },
+        { type: 'button', text: config.localOnly ? '恢复多端同步' : '重新连接', action: 'reconnect' },
         { type: 'button', text: '解除配对', action: 'unpair' }
       ] },
       { type: 'switch', label: '允许其他设备控制本机', value: config.control, action: 'control' },
@@ -755,6 +854,7 @@ nk.registerFeature({
       { type: 'text', text: '我的设备', size: 19, weight: 700 }
     ];
     if (lastError) children.push({ type: 'text', text: lastError, tone: 'sub' });
+    if (config.url && state !== 'open' && !config.localOnly) children.push({ type: 'button', text: '切回本机独立播放', action: 'local' });
     if (nk.host.has('ui.qr')) children.push({ type: 'button', text: '读取配对二维码', action: 'scan' });
     if (state === 'open') {
       if (nk.host.has('backup.snapshot')) children.push({ type: 'button', text: '发送配置快照', action: 'snapshot' });
@@ -763,7 +863,7 @@ nk.registerFeature({
     }
     if (session && session.transfer) children.push({ type: 'text', text: '正在切换播放设备 · ' + session.phase, tone: 'sub' });
     if (session && session.transfer && !transferring && (session.actor === identity().id || session.owner === identity().id)) children.push({ type: 'button', text: '处理未完成接力', action: 'resolve' });
-    if (session && session.owner && session.owner !== identity().id && !devices.some(d => d.id === session.owner && d.online)) children.push({ type: 'button', text: '接管离线设备', action: 'recover' });
+    if (ownerOffline()) children.push({ type: 'button', text: '切回本机播放', action: 'recover' });
     if (transactions.size && !(session && session.transfer)) children.push({ type: 'button', text: '解除接力锁定', action: 'unlock' });
     const current = session && session.owner === identity().id ? nk.player.snapshot({ queue: false }) : session && snapshots.get(session.owner);
     if (current && current.track) children.push({ type: 'text', text: current.track.title + ' · ' + (current.playing ? '播放中' : '暂停'), size: 18 });
@@ -781,7 +881,12 @@ nk.registerFeature({
     try {
       if (action === 'pair') await pair();
       else if (action === 'scan') await pair(true);
-      else if (action === 'reconnect') { await disconnect(); await connect(); }
+      else if (action === 'reconnect') {
+        await disconnect();
+        config.localOnly = false;
+        save();
+        await connect();
+      }
       else if (action === 'unpair') {
         if (!await nk.ui.confirm('解除配对？', '将撤销本机的服务器凭证。')) return {};
         leaving = true;
@@ -800,6 +905,7 @@ nk.registerFeature({
         await nk.net.unpair(config.url);
         token = '';
         config.url = '';
+        config.localOnly = false;
         save();
         leaving = false;
       } else if (action === 'control' || action === 'rename') {
@@ -818,8 +924,11 @@ nk.registerFeature({
           transactions.clear();
         }
       } else if (action === 'recover') {
-        const result = await recoverSession();
-        return { toast: result.ok ? '已接管播放会话' : result.message || result.reason || '接管失败' };
+        const result = await handoff(identity().id);
+        return { toast: result.message || (result.ok ? '已接管播放会话' : result.reason || '接管失败') };
+      } else if (action === 'local') {
+        const result = await localPlayback();
+        return { toast: result.message || (result.ok ? '已切回本机独立播放' : '切换失败') };
       } else if (action === 'code') {
         const r = await api('pair/code', 'POST');
         if (nk.host.has('ui.qr')) await nk.ui.qr.show(config.url + '?code=' + r.code, { title: '添加设备', code: r.code, sub: '五分钟内有效' });
@@ -829,7 +938,7 @@ nk.registerFeature({
       else if (action === 'files') await receiveFile();
       else if (action === 'handoff') {
         const result = await handoff(payload.id);
-        return { toast: result.ok ? '播放接力完成' : result.message || result.reason || '接力失败' };
+        return { toast: result.message || (result.ok ? '播放接力完成' : result.reason || '接力失败') };
       }
       return {};
     } catch (e) { leaving = false; return { toast: errorText(e) }; }
@@ -840,7 +949,7 @@ nk.registerFeature({
     publish();
   },
   onSessionTarget() {
-    if (!supported || !sessionReady || transferring || !session || session.transfer) return;
+    if (!supported || !sessionReady || transferring || !session) return;
     if (selectionTimer !== null) clearTimeout(selectionTimer);
     selectionTimer = setTimeout(async () => {
       selectionTimer = null;
@@ -850,7 +959,8 @@ nk.registerFeature({
         const id = target.kind === 'local' ? identity().id : entry && entry[0];
         if (!id || id === session.owner) return;
         const result = await handoff(id);
-        if (!result.ok) {
+        if (result.ok && result.message) nk.ui.toast(result.message);
+        else if (!result.ok) {
           nk.ui.toast(result.message || '播放设备切换失败');
           const work = updates.catch(() => {}).then(() => reconcileSession(true));
           updates = work;
@@ -863,6 +973,7 @@ nk.registerFeature({
     if (!supported) return;
     if (e.type === 'disable' || e.type === 'uninstall') return disconnect();
     if (e.type === 'foreground' || (e.type === 'network' && e.online)) {
+      if (config.localOnly) return;
       if (!ws) return connect();
       publish();
     }
